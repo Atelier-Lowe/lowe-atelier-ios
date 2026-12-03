@@ -56,6 +56,15 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
     var scanName: String?
     var exportType: String?
     var sendFileLoc: Bool?
+    // « total » = Scan Total : plusieurs pièces dans le même scan (iOS 17+), assemblées en un seul plan
+    var scanMode: String = "piece"
+    private var isTotal: Bool {
+        if #available(iOS 17.0, *) { return scanMode == "total" }
+        return false
+    }
+    private var roomIndex = 0          // pièce en cours (0 = première)
+    private var photosThisRoom = 0
+    private let hintLabel = UILabel()
     var capturedRoomArray: [CapturedRoom] = []
     // Tracks whether the RoomBuilder Task kicked off by captureSession(_:didEndWith:)
     // is still running, so export can be deferred instead of racing it with a fixed timer.
@@ -68,7 +77,8 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
     private var lastPhotoPose: simd_float4x4?
     private var lastPhotoDate = Date.distantPast
     private let ciContext = CIContext(options: nil)
-    private let maxPhotos = 45
+    private var maxPhotos: Int { isTotal ? 120 : 45 }
+    private let maxPhotosPerRoomTotal = 30
     private lazy var photoDir: URL = {
         let d = FileManager.default.temporaryDirectory.appending(path: "LowePhotos-\(Int(Date().timeIntervalSince1970))")
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
@@ -166,12 +176,43 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
         photoLabel.textColor = .white
         photoLabel.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
         photoLabel.textAlignment = .center
-        photoLabel.text = "📷 0"
+        photoLabel.numberOfLines = 2
         view.addSubview(photoLabel)
         NSLayoutConstraint.activate([
             photoLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            photoLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
+            photoLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            photoLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 170),
         ])
+        updatePhotoLabel()
+
+        // consigne affichée quelques secondes (Scan Total)
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+        hintLabel.textColor = .white
+        hintLabel.backgroundColor = UIColor.black.withAlphaComponent(0.6)
+        hintLabel.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        hintLabel.textAlignment = .center
+        hintLabel.numberOfLines = 0
+        hintLabel.layer.cornerRadius = 12
+        hintLabel.layer.masksToBounds = true
+        hintLabel.alpha = 0
+        view.addSubview(hintLabel)
+        NSLayoutConstraint.activate([
+            hintLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+            hintLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
+            hintLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 64),
+        ])
+    }
+
+    private func updatePhotoLabel() {
+        photoLabel.text = isTotal ? "Scan Total · pièce \(roomIndex + 1)\n📷 \(photos.count)" : "📷 \(photos.count)"
+    }
+
+    private func showHint(_ text: String) {
+        hintLabel.text = "  \(text)  "
+        UIView.animate(withDuration: 0.3) { self.hintLabel.alpha = 1 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            UIView.animate(withDuration: 0.5) { self.hintLabel.alpha = 0 }
+        }
     }
 
     private func setupConstraints() {
@@ -201,12 +242,8 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
     }
 
     private func setupPostScanUI() {
-        let supportsAddAnotherRoom: Bool
-        if #available(iOS 17.0, *) {
-            supportsAddAnotherRoom = true
-        } else {
-            supportsAddAnotherRoom = false
-        }
+        // « Pièce suivante » seulement en Scan Total : les autres modes font un plan par scan
+        let supportsAddAnotherRoom = isTotal
 
         // initialize and set up the export button
         exportButton = UIButton()
@@ -219,7 +256,8 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
             ofSize: 16,
             weight: .bold
         )
-        exportButton.setTitle("Valider le scan", for: .normal)  // text
+        let nbRooms = roomIndex + 1
+        exportButton.setTitle(isTotal ? "Terminer le Scan Total (\(nbRooms) pièce\(nbRooms > 1 ? "s" : ""))" : "Valider le scan", for: .normal)
         // round corners
         exportButton.layer.masksToBounds = true
         exportButton.layer.cornerRadius = 15
@@ -245,7 +283,7 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
                 ofSize: 16,
                 weight: .bold
             )
-            anotherScanButton.setTitle("Scanner une autre pièce", for: .normal)  // text
+            anotherScanButton.setTitle("Pièce suivante", for: .normal)
             // round corners
             anotherScanButton.layer.masksToBounds = true
             anotherScanButton.layer.cornerRadius = 15
@@ -549,6 +587,9 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
         )
         isSessionRunning = true
         startPhotos()
+        if isTotal {
+            showHint("Scan Total : faites le tour de la première pièce, puis touchez « Terminer » pour passer à la suivante.")
+        }
     }
 
     // Prend une photo quand le téléphone a bougé (≥ 40 cm ou ≥ 18°) ou toutes les 4 s, au plus 45 photos.
@@ -560,6 +601,7 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
 
     private func maybeTakePhoto() {
         guard isSessionRunning, photos.count < maxPhotos,
+              !isTotal || photosThisRoom < maxPhotosPerRoomTotal,
               let frame = roomCaptureView?.captureSession.arSession.currentFrame else { return }
         guard case .normal = frame.camera.trackingState else { return }
         let T = frame.camera.transform
@@ -587,16 +629,17 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
             "w": Int((Double(res.width) * scale).rounded()), "h": Int((Double(res.height) * scale).rounded()),
             "fx": Double(K[0][0]) * scale, "fy": Double(K[1][1]) * scale,
             "cx": Double(K[2][0]) * scale, "cy": Double(K[2][1]) * scale,
-            "T": m, "t": now.timeIntervalSince1970
+            "T": m, "t": now.timeIntervalSince1970, "r": roomIndex
         ])
-        photoLabel.text = "📷 \(photos.count)"
+        photosThisRoom += 1
+        updatePhotoLabel()
     }
 
     private func writePhotosJson() -> String? {
         guard !photos.isEmpty else { return nil }
         let url = photoDir.appending(path: "photos.json")
         do {
-            let data = try JSONSerialization.data(withJSONObject: ["v": 1, "photos": photos], options: [])
+            let data = try JSONSerialization.data(withJSONObject: ["v": 1, "mode": scanMode, "photos": photos], options: [])
             try data.write(to: url)
             return url.absoluteString
         } catch { return nil }
@@ -604,13 +647,19 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
 
     @IBAction func restartSession() {
         print("[RoomPlan] restarting session")
+        (exportButton.superview as? UIStackView)?.removeFromSuperview()
         exportButton.removeFromSuperview()
         anotherScanButton?.removeFromSuperview()
+        roomIndex += 1
+        photosThisRoom = 0
+        updatePhotoLabel()
+        // même session AR (stop(pauseARSession: false)) : la nouvelle pièce garde le même repère que les précédentes
         roomCaptureView?.captureSession.run(
             configuration: roomCaptureSessionConfig
         )
         isSessionRunning = true
         startPhotos()
+        showHint("Pièce \(roomIndex + 1) : entrez dans la pièce sans couvrir la caméra, faites-en le tour, puis touchez « Terminer ».")
         UIView.transition(
             with: cancelButton,
             duration: 0.5,
@@ -788,8 +837,26 @@ public class LoweRoomPlanModule: Module {
         Events("onDismissEvent")
 
         AsyncFunction("startCapture") { (scanName: String, exportType: String, sendFileLoc: Bool) in
+            self.present(scanName: scanName, exportType: exportType, sendFileLoc: sendFileLoc, mode: "piece")
+        }
+
+        // mode « total » = Scan Total (plusieurs pièces dans le même scan)
+        AsyncFunction("startCaptureMode") { (scanName: String, exportType: String, sendFileLoc: Bool, mode: String) in
+            self.present(scanName: scanName, exportType: exportType, sendFileLoc: sendFileLoc, mode: mode)
+        }
+
+        AsyncFunction("stopCapture") {
+            DispatchQueue.main.async {
+                self.captureViewController?.stopSession()
+                self.captureViewController?.dismiss(animated: true, completion: nil)
+            }
+        }
+    }
+
+    private func present(scanName: String, exportType: String, sendFileLoc: Bool, mode: String) {
             DispatchQueue.main.async {
                 let captureVC = LoweCaptureViewController()
+                captureVC.scanMode = mode
                 captureVC.scanName = scanName
                 captureVC.modalPresentationStyle = .fullScreen
                 captureVC.exportType = exportType
@@ -805,13 +872,5 @@ public class LoweRoomPlanModule: Module {
                 top.present(captureVC, animated: true, completion: nil)
                 self.captureViewController = captureVC
             }
-        }
-
-        AsyncFunction("stopCapture") {
-            DispatchQueue.main.async {
-                self.captureViewController?.stopSession()
-                self.captureViewController?.dismiss(animated: true, completion: nil)
-            }
-        }
     }
 }

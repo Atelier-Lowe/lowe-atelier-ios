@@ -138,7 +138,12 @@ export default function App() {
     }
     if (msg.type === "scan") {
       setBusy(true);
-      RoomPlan.startCapture(msg.name || "piece", "PARAMETRIC", true).catch(() => setBusy(false));
+      const name = msg.name || "piece";
+      // Scan Total : plusieurs pièces dans le même scan (ancienne version du module : scan normal)
+      const go = msg.mode === "total" && typeof RoomPlan.startCaptureMode === "function"
+        ? RoomPlan.startCaptureMode(name, "PARAMETRIC", true, "total")
+        : RoomPlan.startCapture(name, "PARAMETRIC", true);
+      Promise.resolve(go).catch(() => setBusy(false));
     }
   };
 
