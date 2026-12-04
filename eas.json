@@ -8,10 +8,7 @@
       "ios": {
         "resourceClass": "default"
       },
-      "autoIncrement": true,
-      "cache": {
-        "disabled": true
-      }
+      "autoIncrement": true
     }
   },
   "submit": {
