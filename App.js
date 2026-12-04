@@ -11,6 +11,8 @@ import * as Print from "expo-print";
 import { requireNativeModule } from "expo-modules-core";
 // télémètre Leica DISTO en Bluetooth (module natif dans modules/lowe-roomplan/ios/LoweDisto.swift)
 const Disto = requireNativeModule("LoweDisto");
+// lecture des factures dans l'iPhone (OCR Apple + IA d'Apple Intelligence), gratuite et hors ligne
+let Facture = null; try { Facture = requireNativeModule("LoweFacture"); } catch (e) {}
 import { activateKeepAwakeAsync } from "expo-keep-awake";
 
 const APP_URL = "https://lowe-atelier.netlify.app/";
@@ -123,6 +125,14 @@ export default function App() {
           web.current?.injectJavaScript(`window.toast && toast("Le PDF n'a pas pu être créé.");true;`);
         }
       })();
+      return;
+    }
+    if (msg.type === "facture" && typeof msg.id === "string") {
+      const back = (o) => web.current?.injectJavaScript(`window.__onFacture && window.__onFacture(${JSON.stringify(Object.assign({ id: msg.id }, o))});true;`);
+      if (!Facture) { back({ ok: false, erreur: "module absent" }); return; }
+      if (msg.action === "status") { Facture.status().then((r) => back(r)).catch((err) => back({ ia: false, raison: String(err) })); return; }
+      const imgs = Array.isArray(msg.images) ? msg.images.filter((u) => typeof u === "string" && /^data:image\//.test(u)).slice(0, 3) : [];
+      Facture.read(imgs).then((r) => back(r)).catch((err) => back({ ok: false, erreur: String(err) }));
       return;
     }
     if (msg.type === "disto") {

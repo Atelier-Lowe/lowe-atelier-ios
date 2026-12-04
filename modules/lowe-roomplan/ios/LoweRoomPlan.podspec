@@ -13,5 +13,6 @@ Pod::Spec.new do |s|
   s.dependency 'ExpoModulesCore'
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
   s.frameworks = 'RoomPlan', 'RealityKit', 'ARKit', 'CoreImage', 'CoreBluetooth'
+  s.weak_frameworks = 'FoundationModels'  # IA d'Apple (iOS 26+), facultative
   s.source_files = "**/*.{h,m,mm,swift}"
 end
