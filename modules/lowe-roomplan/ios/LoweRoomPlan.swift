@@ -77,8 +77,8 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
     private var lastPhotoPose: simd_float4x4?
     private var lastPhotoDate = Date.distantPast
     private let ciContext = CIContext(options: nil)
-    private var maxPhotos: Int { isTotal ? 120 : 45 }
-    private let maxPhotosPerRoomTotal = 30
+    // photos sans limite de nombre (05/12/2026) : on s'arrête seulement si le téléphone manque de place
+    private var placeOK = true
     private lazy var photoDir: URL = {
         let d = FileManager.default.temporaryDirectory.appending(path: "LowePhotos-\(Int(Date().timeIntervalSince1970))")
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
@@ -600,8 +600,7 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
     private func stopPhotos() { photoTimer?.invalidate(); photoTimer = nil }
 
     private func maybeTakePhoto() {
-        guard isSessionRunning, photos.count < maxPhotos,
-              !isTotal || photosThisRoom < maxPhotosPerRoomTotal,
+        guard isSessionRunning, placeOK,
               let frame = roomCaptureView?.captureSession.arSession.currentFrame else { return }
         guard case .normal = frame.camera.trackingState else { return }
         let T = frame.camera.transform
@@ -633,6 +632,16 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
         ])
         photosThisRoom += 1
         updatePhotoLabel()
+        if photos.count % 25 == 0 { verifierPlace() }
+    }
+
+    // garde au moins 500 Mo libres sur le téléphone
+    private func verifierPlace() {
+        let v = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        if let libre = v?.volumeAvailableCapacityForImportantUsage, libre < 500_000_000 {
+            placeOK = false
+            photoLabel.text = "📷 \(photos.count) (stockage plein, photos arrêtées)"
+        }
     }
 
     private func writePhotosJson() -> String? {
