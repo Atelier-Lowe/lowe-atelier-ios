@@ -79,6 +79,7 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
     private let ciContext = CIContext(options: nil)
     // photos sans limite de nombre (05/12/2026) : on s'arrête seulement si le téléphone manque de place
     private var placeOK = true
+    private var postStack: UIStackView?
     private lazy var photoDir: URL = {
         let d = FileManager.default.temporaryDirectory.appending(path: "LowePhotos-\(Int(Date().timeIntervalSince1970))")
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
@@ -298,6 +299,7 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
         }
 
         let buttonStack = UIStackView(arrangedSubviews: stackedButtons)
+        postStack = buttonStack
         buttonStack.axis = .vertical
         buttonStack.spacing = 16
         buttonStack.distribution = .fillEqually
@@ -340,6 +342,14 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
                 constant: -40
             ),
         ])
+        // la vue 3D de fin de scan d'Apple peut passer devant : on remet nos boutons au premier plan
+        garderBoutonsDevant()
+        for d in [0.5, 1.5, 3.0, 6.0] { DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in self?.garderBoutonsDevant() } }
+    }
+
+    private func garderBoutonsDevant() {
+        if let st = postStack, st.superview != nil { view.bringSubviewToFront(st) }
+        view.bringSubviewToFront(finishButton); view.bringSubviewToFront(cancelButton); view.bringSubviewToFront(photoLabel)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -390,6 +400,21 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
 
         // add the overlay above the roomCaptureView but below other UI elements
         self.view.insertSubview(overlayView, aboveSubview: roomCaptureView!)
+        // message + roue pendant le calcul (un grand logement peut prendre plus d'une minute)
+        let attente = UILabel()
+        attente.translatesAutoresizingMaskIntoConstraints = false
+        attente.text = "Enregistrement du scan…\nNe quittez pas l'appli : un grand logement peut prendre 1 à 2 minutes."
+        attente.numberOfLines = 0; attente.textAlignment = .center
+        attente.textColor = .darkGray; attente.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
+        let roue = UIActivityIndicatorView(style: .large); roue.translatesAutoresizingMaskIntoConstraints = false; roue.startAnimating()
+        overlayView.addSubview(attente); overlayView.addSubview(roue)
+        NSLayoutConstraint.activate([
+            roue.centerXAnchor.constraint(equalTo: overlayView.centerXAnchor),
+            roue.centerYAnchor.constraint(equalTo: overlayView.centerYAnchor, constant: -30),
+            attente.topAnchor.constraint(equalTo: roue.bottomAnchor, constant: 18),
+            attente.leadingAnchor.constraint(equalTo: overlayView.leadingAnchor, constant: 30),
+            attente.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor, constant: -30),
+        ])
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             if self.isBuildingRoom {
@@ -400,15 +425,19 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
                 self.pendingExportAfterBuild = true
                 // Safety net: if didEndWith/RoomBuilder never completes (or takes
                 // far longer than expected), don't hang forever with no feedback.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 150) {
                     guard self.pendingExportAfterBuild else { return }
                     self.pendingExportAfterBuild = false
                     self.isBuildingRoom = false
                     print("[RoomPlan] Timed out waiting for room data to finish processing.")
-                    self.sendScanResultAndDismiss(
-                        status: .Error,
-                        errorMessage: "Le scan met trop de temps à se terminer. Réessayez."
-                    )
+                    if !self.capturedRoomArray.isEmpty || self.finalResults != nil {
+                        self.exportResults()   // on enregistre ce qui est prêt plutôt que de tout perdre
+                    } else {
+                        self.sendScanResultAndDismiss(
+                            status: .Error,
+                            errorMessage: "Le scan n'a pas pu être calculé (espace trop grand ?). Scannez une pièce à la fois avec « Fin de pièce »."
+                        )
+                    }
                 }
             } else {
                 self.exportResults()
@@ -459,6 +488,33 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
                 let jsonEncoder = JSONEncoder()
 
                 if #available(iOS 17.0, *) {
+                    // 05/12/2026 : on ne perd plus le scan. Une seule pièce → enregistrée directement (sans StructureBuilder,
+                    // qui pouvait bloquer sur un très grand espace) ; plusieurs pièces → assemblage, sinon pièces séparées.
+                    var rooms = capturedRoomArray
+                    if rooms.isEmpty, let r = finalResults { rooms = [r] }
+                    if rooms.count == 1 {
+                        let jsonData = try jsonEncoder.encode(rooms[0])
+                        try jsonData.write(to: capturedRoomURL)
+                        try? rooms[0].export(to: destinationURL, exportOptions: finalExportType)
+                        self.envoyer(destinationURL, capturedRoomURL, destinationFolderURL)
+                        return
+                    }
+                    if rooms.count > 1 {
+                        do {
+                            finalStructure = try await structureBuilder.capturedStructure(from: rooms)
+                            let jsonData = try jsonEncoder.encode(finalStructure)
+                            try jsonData.write(to: capturedRoomURL)
+                            try? finalStructure?.export(to: destinationURL, exportOptions: finalExportType)
+                            finalStructure = nil
+                        } catch {
+                            print("[RoomPlan] Assemblage impossible, pièces séparées : \(error)")
+                            let liste = try rooms.map { try JSONSerialization.jsonObject(with: jsonEncoder.encode($0)) }
+                            let jsonData = try JSONSerialization.data(withJSONObject: ["rooms": liste, "assemblage": "echec"] as [String: Any])
+                            try jsonData.write(to: capturedRoomURL)
+                        }
+                        self.envoyer(destinationURL, capturedRoomURL, destinationFolderURL)
+                        return
+                    }
                     guard !capturedRoomArray.isEmpty else {
                         throw NSError(
                             domain: "ExpoRoomPlan",
@@ -499,7 +555,19 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
                     )
                 }
 
-                let shouldSendFileLoc = sendFileLoc ?? false
+                self.envoyer(destinationURL, capturedRoomURL, destinationFolderURL)
+            } catch {
+                print("[RoomPlan] ERROR MERGING")
+                print("[RoomPlan] Error = \(error)")
+                self.sendScanResultAndDismiss(status: .Error, errorMessage: error.localizedDescription)
+                return
+            }
+        }
+    }
+
+    private func envoyer(_ destinationURL: URL, _ capturedRoomURL: URL, _ destinationFolderURL: URL) {
+        DispatchQueue.main.async {
+                let shouldSendFileLoc = self.sendFileLoc ?? false
 
                 if (shouldSendFileLoc) {
                     self.sendScanResultAndDismiss(status: .OK, scanUrl: destinationURL.absoluteString, jsonUrl: capturedRoomURL.absoluteString)
@@ -524,14 +592,7 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
                     popOver.sourceView = self.exportButton
                 }
 
-                present(activityVC, animated: true, completion: nil)
-
-            } catch {
-                print("[RoomPlan] ERROR MERGING")
-                print("[RoomPlan] Error = \(error)")
-                self.sendScanResultAndDismiss(status: .Error, errorMessage: error.localizedDescription)
-                return
-            }
+                self.present(activityVC, animated: true, completion: nil)
         }
     }
 
@@ -588,7 +649,8 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
         isSessionRunning = true
         startPhotos()
         if isTotal {
-            showHint("Scan Total : faites le tour de la première pièce, puis touchez « Terminer » pour passer à la suivante.")
+            finishButton.setTitle("Fin de pièce", for: .normal)
+            showHint("Scan Total : une pièce à la fois. Faites le tour de la pièce, touchez « Fin de pièce », puis « Pièce suivante ».")
         }
     }
 
@@ -668,7 +730,7 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
         )
         isSessionRunning = true
         startPhotos()
-        showHint("Pièce \(roomIndex + 1) : entrez dans la pièce sans couvrir la caméra, faites-en le tour, puis touchez « Terminer ».")
+        showHint("Pièce \(roomIndex + 1) : entrez dans la pièce sans couvrir la caméra, faites-en le tour, puis touchez « Fin de pièce ».")
         UIView.transition(
             with: cancelButton,
             duration: 0.5,
