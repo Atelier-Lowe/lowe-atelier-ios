@@ -655,34 +655,56 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
     }
 
     // Prend une photo quand le téléphone a bougé (≥ 40 cm ou ≥ 18°) ou toutes les 4 s, au plus 45 photos.
-    private func startPhotos() {
-        photoTimer?.invalidate()
-        photoTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in self?.maybeTakePhoto() }
+    // 05/12/2026 : plus de photos automatiques ; un bouton 📷 sous le scan prend une photo à la demande
+    private let shutter = UIButton(type: .system)
+    private func setupShutter() {
+        guard shutter.superview == nil else { return }
+        shutter.translatesAutoresizingMaskIntoConstraints = false
+        shutter.setTitle("📷", for: .normal)
+        shutter.titleLabel?.font = UIFont.systemFont(ofSize: 26)
+        shutter.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        shutter.layer.cornerRadius = 32
+        shutter.layer.borderWidth = 3
+        shutter.layer.borderColor = UIColor.white.cgColor
+        shutter.accessibilityLabel = "Prendre une photo"
+        shutter.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
+        view.addSubview(shutter)
+        NSLayoutConstraint.activate([
+            shutter.widthAnchor.constraint(equalToConstant: 64),
+            shutter.heightAnchor.constraint(equalToConstant: 64),
+            shutter.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -22),
+            shutter.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -24),
+        ])
     }
-    private func stopPhotos() { photoTimer?.invalidate(); photoTimer = nil }
+    @objc private func shutterTapped() {
+        guard isSessionRunning else { return }
+        if takePhoto() {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            let flash = UIView(frame: view.bounds); flash.backgroundColor = .white; flash.alpha = 0.7; flash.isUserInteractionEnabled = false
+            view.addSubview(flash); UIView.animate(withDuration: 0.25, animations: { flash.alpha = 0 }) { _ in flash.removeFromSuperview() }
+        } else {
+            showHint("Photo impossible pour l'instant : bougez doucement l'iPhone et réessayez.")
+        }
+    }
+    private func startPhotos() { setupShutter(); shutter.isHidden = false; view.bringSubviewToFront(shutter) }
+    private func stopPhotos() { photoTimer?.invalidate(); photoTimer = nil; shutter.isHidden = true }
 
-    private func maybeTakePhoto() {
+    @discardableResult
+    private func takePhoto() -> Bool {
         guard isSessionRunning, placeOK,
-              let frame = roomCaptureView?.captureSession.arSession.currentFrame else { return }
-        guard case .normal = frame.camera.trackingState else { return }
+              let frame = roomCaptureView?.captureSession.arSession.currentFrame else { return false }
+        guard case .normal = frame.camera.trackingState else { return false }
         let T = frame.camera.transform
         let now = Date()
-        if now.timeIntervalSince(lastPhotoDate) < 0.9 { return }
-        if let L = lastPhotoPose {
-            let d = simd_distance(simd_make_float3(T.columns.3), simd_make_float3(L.columns.3))
-            let f1 = simd_normalize(simd_make_float3(T.columns.2)), f0 = simd_normalize(simd_make_float3(L.columns.2))
-            let ang = acos(max(-1, min(1, simd_dot(f1, f0))))
-            if d < 0.4 && ang < 0.31 && now.timeIntervalSince(lastPhotoDate) < 4 { return }
-        }
         lastPhotoPose = T; lastPhotoDate = now
         let K = frame.camera.intrinsics, res = frame.camera.imageResolution
-        let scale = 1280.0 / Double(max(res.width, res.height))
+        let scale = 1600.0 / Double(max(res.width, res.height))
         let img = CIImage(cvPixelBuffer: frame.capturedImage).transformed(by: CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale)))
         let idx = photos.count
         let url = photoDir.appending(path: String(format: "p%03d.jpg", idx))
         guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-              let data = ciContext.jpegRepresentation(of: img, colorSpace: cs, options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.62]) else { return }
-        do { try data.write(to: url) } catch { return }
+              let data = ciContext.jpegRepresentation(of: img, colorSpace: cs, options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.75]) else { return false }
+        do { try data.write(to: url) } catch { return false }
         var m: [Float] = []
         for c in 0..<4 { let col = T[c]; m += [col.x, col.y, col.z, col.w] }
         photos.append([
@@ -695,6 +717,7 @@ class LoweCaptureViewController: UIViewController, RoomCaptureViewDelegate,
         photosThisRoom += 1
         updatePhotoLabel()
         if photos.count % 25 == 0 { verifierPlace() }
+        return true
     }
 
     // garde au moins 500 Mo libres sur le téléphone
